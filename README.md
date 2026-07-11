@@ -41,11 +41,11 @@ npm run dev
 
 ## GitHub Pages公開
 
-1. GitHubリポジトリの Settings → Secrets and variables → Actions に次を登録します。
-   - `VITE_SUPABASE_URL`
-   - `VITE_SUPABASE_ANON_KEY`
+1. `.github/workflows/deploy.yml` の `VITE_SUPABASE_URL` と `VITE_SUPABASE_ANON_KEY` が、Supabaseダッシュボードの現行値と一致していることを確認します。
 2. Settings → Pages → Source を **GitHub Actions** にします。
 3. mainブランチへpushすると `.github/workflows/deploy.yml` がビルド・公開します。
+
+Publishable keyをSupabase側でローテーションした場合は、ワークフローの値も同時に更新して再デプロイしてください。値が古いと認証APIが `Invalid API key` を返し、ログインメールは送信されません。
 
 anon/publishable keyはRLSと併用するブラウザ公開用キーです。Service Role Key、Slack Webhook、メールAPIキー、個人情報、実データのバックアップはリポジトリや `VITE_` 環境変数へ保存しないでください。
 

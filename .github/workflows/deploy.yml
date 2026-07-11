@@ -25,8 +25,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
         env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          # These are browser-facing project coordinates. The publishable key
+          # is intentionally public and remains protected by Supabase RLS.
+          # Never place an sb_secret_ or service_role key here.
+          VITE_SUPABASE_URL: https://wxkheiytmddqpjlaefct.supabase.co
+          VITE_SUPABASE_ANON_KEY: sb_publishable_VtEQgNeMIUzdprj28BITaw_3zDpFGSp
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
