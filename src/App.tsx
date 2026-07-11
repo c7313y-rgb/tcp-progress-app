@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, AlertTriangle, BarChart3, CheckCircle2, ChevronDown, Clock3, Cloud, Database, Download, Filter, LayoutDashboard, ListChecks, LogOut, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, Upload, Users } from 'lucide-react'
 import { initialKpis, initialTasks } from './data'
-import { isSupabaseConfigured, supabase } from './supabase'
+import { isSupabaseConfigured, supabase, supabaseKeyLooksValid } from './supabase'
 import { daysUntil, exportBackup, exportKpisCsv, exportTasksCsv, parseBackup } from './utils'
 import type { AppRole, Company, KPI, Priority, Profile, Status, Task, UpdateLog } from './types'
 
@@ -27,6 +27,7 @@ const emptyTask = (company: Company): Task => ({
 function App() {
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured)
   const [sessionId, setSessionId] = useState<string | null>(null)
+  const [recoveringPassword, setRecoveringPassword] = useState(false)
   const [profile, setProfile] = useState<Profile | null>(null)
   const [tasks, setTasks] = useState<Task[]>(() => loadLocal('tcp_tasks', initialTasks))
   const [kpis, setKpis] = useState<KPI[]>(() => loadLocal('tcp_kpis', initialKpis))
@@ -48,7 +49,19 @@ function App() {
     if (!supabase) return
     const client = supabase
     const loadProfile = async (id: string) => {
-      const { data } = await client.from('profiles').select('id,full_name,company,role').eq('id', id).single()
+      const { data: userData } = await client.auth.getUser()
+      let { data } = await client.from('profiles').select('id,full_name,company,role').eq('id', id).maybeSingle()
+      if (!data && userData.user) {
+        const metadata = userData.user.user_metadata ?? {}
+        const requestedCompany = companies.includes(metadata.company as Company) ? metadata.company as Company : 'JTB'
+        const { data: created } = await client.from('profiles').insert({
+          id,
+          full_name: metadata.full_name || userData.user.email?.split('@')[0] || '利用者',
+          company: requestedCompany,
+          role: 'viewer',
+        }).select('id,full_name,company,role').single()
+        data = created
+      }
       if (data) {
         const p = { id: data.id, fullName: data.full_name, company: data.company as Company, role: data.role as AppRole }
         setProfile(p); setMyCompany(p.company)
@@ -59,7 +72,8 @@ function App() {
       const id = data.session?.user.id ?? null; setSessionId(id)
       if (id) void loadProfile(id); else setAuthReady(true)
     })
-    const { data: listener } = client.auth.onAuthStateChange((_event, session) => {
+    const { data: listener } = client.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') setRecoveringPassword(true)
       const id = session?.user.id ?? null; setSessionId(id); setProfile(null)
       if (id) void loadProfile(id); else setAuthReady(true)
     })
@@ -212,6 +226,7 @@ function App() {
 
   if (!authReady) return <div className="auth-page"><div className="auth-card"><div className="brand-mark">TCP</div><h1>接続しています</h1><p>安全なワークスペースを準備中です。</p></div></div>
   if (isSupabaseConfigured && !sessionId) return <Login />
+  if (isSupabaseConfigured && sessionId && recoveringPassword) return <PasswordRecovery onDone={() => setRecoveringPassword(false)} />
   if (isSupabaseConfigured && sessionId && !profile) return <div className="auth-page"><div className="auth-card"><ShieldCheck size={32}/><h1>利用登録が必要です</h1><p>管理者に招待を依頼してください。ログイン済みアカウントにプロフィールが登録されると利用できます。</p><button className="ghost" onClick={() => supabase?.auth.signOut()}><LogOut size={16}/>ログアウト</button></div></div>
 
   return <div className="app-shell">
@@ -300,11 +315,116 @@ function App() {
 function NavItem({ active, icon, label, onClick }: { active: boolean; icon: React.ReactNode; label: string; onClick: () => void }) { return <button className={active ? 'active' : ''} onClick={onClick}>{icon}<span>{label}</span></button> }
 function Metric({ title, value, detail, icon, tone }: { title: string; value: string; detail: string; icon: React.ReactNode; tone: string }) { return <div className={`metric ${tone}`}><div className="metric-icon">{icon}</div><div><span>{title}</span><strong>{value}</strong><small>{detail}</small></div></div> }
 
+// Map raw Supabase auth errors to actionable Japanese guidance, so a
+// misconfiguration is not hidden behind a generic "wrong password" message.
+function describeAuthError(raw: string): string {
+  const m = (raw || '').toLowerCase()
+  if (m.includes('api key') || m.includes('invalid jwt') || m.includes('jwt'))
+    return `設定エラー：Supabaseの公開キー（VITE_SUPABASE_ANON_KEY）が無効です。GitHubのSecretsとSupabaseのキーを確認してください。（${raw}）`
+  if (m.includes('email not confirmed'))
+    return 'メール確認が完了していません。登録時に届いた最新の確認メールを開き、本文のリンクを押してください。'
+  if (m.includes('invalid login credentials'))
+    return 'メールアドレスまたはパスワードが違います。アカウント未作成の場合は下の「新規登録」から作成してください。'
+  if (m.includes('email logins are disabled') || m.includes('signups not allowed') || m.includes('signup is disabled'))
+    return '登録／メールログインが無効です。Supabase の Authentication 設定で Email プロバイダと Sign up を有効にしてください。'
+  if (m.includes('rate limit') || m.includes('too many'))
+    return 'メール送信回数の上限に達しました。しばらく待ってから、1回だけ再送してください。'
+  if (m.includes('failed to fetch') || m.includes('network'))
+    return '通信エラー：SupabaseのURL設定、またはネットワークをご確認ください。'
+  return `エラー：${raw}`
+}
+
 function Login() {
-  const [email, setEmail] = useState(''), [password, setPassword] = useState(''), [busy, setBusy] = useState(false), [message, setMessage] = useState('')
-  const login = async (e: React.FormEvent) => { e.preventDefault(); setBusy(true); setMessage(''); const { error } = await supabase!.auth.signInWithPassword({ email, password }); if (error) setMessage('メールアドレスまたはパスワードを確認してください。'); setBusy(false) }
-  const magic = async () => { if (!email) return setMessage('メールアドレスを入力してください。'); setBusy(true); const { error } = await supabase!.auth.signInWithOtp({ email, options: { emailRedirectTo: window.location.href } }); setMessage(error ? '送信できませんでした。管理者にご確認ください。' : 'ログインリンクをメールで送信しました。'); setBusy(false) }
-  return <div className="auth-page"><form className="auth-card" onSubmit={login}><div className="brand-mark">TCP</div><span className="eyebrow">TOCHIGI CONSORTIUM</span><h1>Progress Hub</h1><p>各社の業務・KPI・意思決定を、安全にひとつの場所で。</p><label>メールアドレス<input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.jp" /></label><label>パスワード<input type="password" required value={password} onChange={e => setPassword(e.target.value)} /></label>{message && <div className="auth-message">{message}</div>}<button className="primary" disabled={busy}>{busy ? '確認中…' : 'ログイン'}</button><button type="button" className="magic-link" onClick={magic} disabled={busy}>メールのログインリンクを受け取る</button><small><ShieldCheck size={14}/>会社別のアクセス権限で保護されています</small></form></div>
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin')
+  const [email, setEmail] = useState(''), [password, setPassword] = useState('')
+  const [fullName, setFullName] = useState(''), [company, setCompany] = useState<Company>('JTB')
+  const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [ok, setOk] = useState(false)
+  const configError = !supabaseKeyLooksValid
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault(); setBusy(true); setMessage(''); setOk(false)
+    try {
+      if (mode === 'signin') {
+        const { error } = await supabase!.auth.signInWithPassword({ email, password })
+        if (error) setMessage(describeAuthError(error.message))
+      } else {
+        const { data, error } = await supabase!.auth.signUp({
+          email, password,
+          options: { data: { full_name: fullName || email.split('@')[0], company } },
+        })
+        if (error) setMessage(describeAuthError(error.message))
+        else if (!data.session) { setOk(true); setMessage('確認メールを送信しました。メール内のリンクを開いてください。初回登録は閲覧権限で開始し、編集権限は会社管理者が承認します。') }
+      }
+    } catch (err) {
+      setMessage(describeAuthError((err as Error).message))
+    }
+    setBusy(false)
+  }
+
+  const magic = async () => {
+    if (!email) return setMessage('メールアドレスを入力してください。')
+    setBusy(true); setMessage(''); setOk(false)
+    const { error } = await supabase!.auth.signInWithOtp({ email, options: { emailRedirectTo: `${window.location.origin}${window.location.pathname}`, shouldCreateUser: false } })
+    if (error) setMessage(describeAuthError(error.message))
+    else { setOk(true); setMessage('ログインリンクをメールで送信しました。') }
+    setBusy(false)
+  }
+
+  const resetPassword = async () => {
+    if (!email) return setMessage('先にメールアドレスを入力してください。')
+    setBusy(true); setMessage(''); setOk(false)
+    const { error } = await supabase!.auth.resetPasswordForEmail(email, { redirectTo: `${window.location.origin}${window.location.pathname}` })
+    if (error) setMessage(describeAuthError(error.message))
+    else { setOk(true); setMessage('パスワード再設定メールを送信しました。メール内のリンクを開いてください。') }
+    setBusy(false)
+  }
+
+  return <div className="auth-page"><form className="auth-card" onSubmit={submit}>
+    <div className="brand-mark">TCP</div>
+    <span className="eyebrow">TOCHIGI CONSORTIUM</span>
+    <h1>Progress Hub</h1>
+    <p>各社の業務・KPI・意思決定を、安全にひとつの場所で。</p>
+    {configError && <div className="auth-message" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca' }}>設定エラー：SupabaseのURLまたは公開キーが未設定です。管理者へお問い合わせください。</div>}
+    {mode === 'signup' && <>
+      <label>お名前<input value={fullName} onChange={e => setFullName(e.target.value)} placeholder="山田 太郎" /></label>
+      <label>所属会社<select value={company} onChange={e => setCompany(e.target.value as Company)}>{companies.map(c => <option key={c}>{c}</option>)}</select></label>
+    </>}
+    <label>メールアドレス<input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.jp" /></label>
+    <label>パスワード<input type="password" required minLength={6} value={password} onChange={e => setPassword(e.target.value)} placeholder="6文字以上" /></label>
+    {message && <div className="auth-message" style={ok ? { background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' } : undefined}>{message}</div>}
+    <button className="primary" disabled={busy}>{busy ? '処理中…' : mode === 'signin' ? 'ログイン' : '新規登録'}</button>
+    <button type="button" className="magic-link" onClick={() => { setMode(mode === 'signin' ? 'signup' : 'signin'); setMessage(''); setOk(false) }} disabled={busy}>{mode === 'signin' ? 'アカウントをお持ちでない方は「新規登録」' : 'すでにアカウントをお持ちの方は「ログイン」'}</button>
+    <button type="button" className="magic-link" onClick={magic} disabled={busy}>メールのログインリンクを受け取る</button>
+    {mode === 'signin' && <button type="button" className="magic-link" onClick={resetPassword} disabled={busy}>パスワードを忘れた方</button>}
+    <small><ShieldCheck size={14}/>会社別のアクセス権限で保護されています</small>
+  </form></div>
+}
+
+function PasswordRecovery({ onDone }: { onDone: () => void }) {
+  const [password, setPassword] = useState(''), [confirmation, setConfirmation] = useState('')
+  const [busy, setBusy] = useState(false), [message, setMessage] = useState('')
+
+  const updatePassword = async (e: React.FormEvent) => {
+    e.preventDefault(); setMessage('')
+    if (password.length < 8) return setMessage('新しいパスワードは8文字以上で入力してください。')
+    if (password !== confirmation) return setMessage('確認用パスワードが一致しません。')
+    setBusy(true)
+    const { error } = await supabase!.auth.updateUser({ password })
+    setBusy(false)
+    if (error) return setMessage(describeAuthError(error.message))
+    onDone()
+  }
+
+  return <div className="auth-page"><form className="auth-card" onSubmit={updatePassword}>
+    <div className="brand-mark">TCP</div>
+    <span className="eyebrow">PASSWORD RECOVERY</span>
+    <h1>新しいパスワードを設定</h1>
+    <p>今後のログインに使用するパスワードを入力してください。</p>
+    <label>新しいパスワード<input type="password" required minLength={8} autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} placeholder="8文字以上" /></label>
+    <label>新しいパスワード（確認）<input type="password" required minLength={8} autoComplete="new-password" value={confirmation} onChange={e => setConfirmation(e.target.value)} /></label>
+    {message && <div className="auth-message">{message}</div>}
+    <button className="primary" disabled={busy}>{busy ? '更新中…' : 'パスワードを更新'}</button>
+  </form></div>
 }
 
 const roleLabel = (role: AppRole) => ({ super_admin: 'JTB PMO・全体管理者', company_admin: '会社管理者', member: '担当者', viewer: '閲覧者', external_viewer: '外部確認者' }[role])

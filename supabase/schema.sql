@@ -3,7 +3,7 @@ create extension if not exists pgcrypto;
 create type public.app_role as enum ('super_admin','company_admin','member','viewer','external_viewer');
 
 create table public.organizations (id uuid primary key default gen_random_uuid(), name text unique not null, created_at timestamptz default now());
-create table public.profiles (id uuid primary key references auth.users(id) on delete cascade, full_name text not null, company text not null, role public.app_role not null default 'member', created_at timestamptz default now());
+create table public.profiles (id uuid primary key references auth.users(id) on delete cascade, full_name text not null, company text not null, role public.app_role not null default 'viewer', created_at timestamptz default now());
 create table public.tasks (id text primary key, title text not null, company text not null, owner text not null default '', due_date date not null, status text not null check(status in ('未着手','進行中','レビュー中','完了','遅延')), progress integer not null default 0 check(progress between 0 and 100), priority text not null, weight numeric not null default 1 check(weight > 0), kpi_id text, deliverable text not null default '', notes text not null default '', updated_by uuid references public.profiles(id), updated_at timestamptz not null default now());
 create table public.kpis (id text primary key, name text not null, owner text not null, target numeric not null check(target > 0), actual numeric not null default 0, unit text not null, due_date date not null, updated_by uuid references public.profiles(id), updated_at timestamptz default now());
 alter table public.tasks add constraint tasks_kpi_fk foreign key(kpi_id) references public.kpis(id) on delete set null;
@@ -29,6 +29,29 @@ create policy logs_insert on public.update_logs for insert to authenticated with
 create policy approvals_read on public.approvals for select to authenticated using(is_admin() or requested_by=auth.uid() or exists(select 1 from tasks t where t.id=task_id and t.company=my_company()));
 create policy approvals_insert on public.approvals for insert to authenticated with check(requested_by=auth.uid() and my_role() in ('company_admin','member'));
 create policy approvals_review on public.approvals for update to authenticated using(is_admin()) with check(is_admin());
+
+-- Auto-create a profile row whenever a new auth user signs up, so users are not
+-- stuck on the "利用登録が必要です" screen after logging in. Company/full_name are
+-- taken from the sign-up metadata; role defaults to read-only until approved.
+create or replace function public.handle_new_user() returns trigger language plpgsql security definer set search_path=public as $$
+begin
+  insert into public.profiles (id, full_name, company, role)
+  values (
+    new.id,
+    coalesce(nullif(new.raw_user_meta_data->>'full_name',''), split_part(new.email,'@',1)),
+    coalesce(nullif(new.raw_user_meta_data->>'company',''), 'JTB'),
+    'viewer'
+  )
+  on conflict (id) do nothing;
+  return new;
+end $$;
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created after insert on auth.users for each row execute function public.handle_new_user();
+-- Fallback for accounts created before the trigger existed. Users may only
+-- create their own read-only profile; they cannot grant themselves edit/admin rights.
+drop policy if exists profile_self_insert on public.profiles;
+create policy profile_self_insert on public.profiles for insert to authenticated
+  with check(id=auth.uid() and role='viewer' and company in ('JTB','イトーキ','NOLTY/Edutex','朝日新聞社'));
 
 create or replace function public.touch_updated_at() returns trigger language plpgsql as $$ begin new.updated_at=now(); new.updated_by=auth.uid(); return new; end $$;
 create trigger tasks_touch before update on public.tasks for each row execute function public.touch_updated_at(); create trigger kpis_touch before update on public.kpis for each row execute function public.touch_updated_at();
